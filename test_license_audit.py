@@ -89,6 +89,60 @@ def test_parse_requirements(tmp_path):
 
 
 # ─────────────────────────────────────────────
+# parse_pyproject(PEP 621形式 / Poetry形式)
+# ─────────────────────────────────────────────
+
+def test_parse_pyproject_pep621(tmp_path):
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(
+        '[project]\n'
+        'name = "demo"\n'
+        'dependencies = [\n'
+        '    "requests==2.31.0",\n'
+        '    "flask>=2.0",\n'
+        ']\n'
+        '\n'
+        '[project.optional-dependencies]\n'
+        'db = ["psycopg2==2.9.9"]\n',
+        encoding="utf-8",
+    )
+    entries = license_audit.parse_pyproject(pyproject)
+    by_name = {e["name"]: e for e in entries if e["name"]}
+
+    assert by_name["requests"]["version"] == "2.31.0"
+    assert by_name["flask"]["version"] is None  # >= は固定されていない
+    # optional-dependencies のグループも対象に含まれる
+    assert by_name["psycopg2"]["version"] == "2.9.9"
+
+
+def test_parse_pyproject_poetry(tmp_path):
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(
+        '[tool.poetry]\n'
+        'name = "demo"\n'
+        '\n'
+        '[tool.poetry.dependencies]\n'
+        'python = "^3.9"\n'
+        'requests = "^2.31.0"\n'
+        'mysql-connector-python = {version = "^8.0.33"}\n'
+        'local-lib = {path = "../local-lib"}\n',
+        encoding="utf-8",
+    )
+    entries = license_audit.parse_pyproject(pyproject)
+    by_name = {e["name"]: e for e in entries if e["name"]}
+
+    # "python" キー自体はPyPIパッケージではないため対象に含まれない
+    assert "python" not in by_name
+    # Poetryのバージョン指定(^, ~)は範囲指定のため、常に最新版判定(version=None)
+    assert by_name["requests"]["version"] is None
+    assert by_name["mysql-connector-python"]["version"] is None
+
+    # path指定のローカルパッケージは対象外として扱う
+    skipped = [e for e in entries if e["name"] is None]
+    assert any("git/path/url" in e["skip_reason"] for e in skipped)
+
+
+# ─────────────────────────────────────────────
 # fetch_package_info (urlopenをモック)
 # ─────────────────────────────────────────────
 
@@ -139,7 +193,7 @@ def test_fetch_package_info_connection_error():
 
 
 # ─────────────────────────────────────────────
-# audit_requirements / build_report (fetch_package_infoをモック)
+# audit_dependency_file / build_report (fetch_package_infoをモック)
 # ─────────────────────────────────────────────
 
 def _stub_fetch(name, version=None):
@@ -152,7 +206,7 @@ def _stub_fetch(name, version=None):
     return table.get(name, ([], None, version, f"PyPIに見つかりませんでした({name})"))
 
 
-def test_audit_requirements(tmp_path, monkeypatch):
+def test_audit_dependency_file_requirements(tmp_path, monkeypatch):
     req = tmp_path / "requirements.txt"
     req.write_text(
         "good-lib==1.0.0\n"
@@ -164,13 +218,54 @@ def test_audit_requirements(tmp_path, monkeypatch):
     monkeypatch.setattr(license_audit, "fetch_package_info", _stub_fetch)
     monkeypatch.setattr(license_audit.time, "sleep", lambda *_: None)
 
-    results = license_audit.audit_requirements(req)
+    results = license_audit.audit_dependency_file(req, "requirements")
     levels = {r["name"]: r["level"] for r in results}
 
     assert levels["good-lib"] == "green"
     assert levels["copyleft-lib"] == "red"
     assert levels["weak-copyleft-lib"] == "yellow"
     assert levels["missing-lib"] == "gray"
+
+
+def test_audit_dependency_file_pyproject(tmp_path, monkeypatch):
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(
+        '[project]\n'
+        'name = "demo"\n'
+        'dependencies = ["good-lib==1.0.0", "copyleft-lib==2.0.0"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(license_audit, "fetch_package_info", _stub_fetch)
+    monkeypatch.setattr(license_audit.time, "sleep", lambda *_: None)
+
+    results = license_audit.audit_dependency_file(pyproject, "pyproject")
+    levels = {r["name"]: r["level"] for r in results}
+
+    assert levels["good-lib"] == "green"
+    assert levels["copyleft-lib"] == "red"
+
+
+def test_find_dependency_file_prefers_requirements(tmp_path):
+    (tmp_path / "requirements.txt").write_text("good-lib==1.0.0\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text('[project]\ndependencies = []\n', encoding="utf-8")
+
+    path, kind = license_audit.find_dependency_file(tmp_path)
+    assert kind == "requirements"
+    assert path.name == "requirements.txt"
+
+
+def test_find_dependency_file_falls_back_to_pyproject(tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[project]\ndependencies = []\n', encoding="utf-8")
+
+    path, kind = license_audit.find_dependency_file(tmp_path)
+    assert kind == "pyproject"
+    assert path.name == "pyproject.toml"
+
+
+def test_find_dependency_file_none(tmp_path):
+    path, kind = license_audit.find_dependency_file(tmp_path)
+    assert path is None
+    assert kind is None
 
 
 def test_build_report_creates_expected_sheets(tmp_path, monkeypatch):

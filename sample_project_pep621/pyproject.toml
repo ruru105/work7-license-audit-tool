@@ -1,0 +1,13 @@
+[project]
+name = "demo-app"
+version = "0.1.0"
+dependencies = [
+    "requests==2.31.0",
+    "PyYAML==6.0.1",
+]
+
+[project.optional-dependencies]
+db = [
+    "psycopg2==2.9.9",
+    "mysql-connector-python==8.0.33",
+]

@@ -5,9 +5,10 @@
 AIにコードを書いてもらった(バイブコーディングした)あと、公開・納品する前に
 「使っているライブラリのライセンス的に問題ないか」を確認するツールです。
 
-requirements.txt に書かれた各ライブラリについて、PyPI(Python Package Index)の
-公開情報からライセンスを調べ、4段階(🔴要注意 / 🟡要確認 / 🟢問題なし / ⚪不明)で
-判定し、日本語のExcelレポートにまとめます。
+requirements.txt または pyproject.toml(PEP 621形式 / Poetry形式)に書かれた
+各ライブラリについて、PyPI(Python Package Index)の公開情報からライセンスを調べ、
+4段階(🔴要注意 / 🟡要確認 / 🟢問題なし / ⚪不明)で判定し、日本語のExcelレポートに
+まとめます。
 
 このツールが示すのは「気づきのきっかけ」です。ライセンス表記は自由記述であり、
 自動判定には限界があります。実際に配布・商用利用する前には、各ライブラリの
@@ -30,6 +31,11 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+try:
+    import tomllib  # Python 3.11以降は標準ライブラリ
+except ModuleNotFoundError:  # Python 3.9/3.10用のバックポート(requirements.txtに記載)
+    import tomli as tomllib
+
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
@@ -48,10 +54,41 @@ LEVEL_FILL = {
     "gray": PatternFill("solid", fgColor="D9D9D9"),
 }
 
-# requirements.txt の1行から パッケージ名 / バージョン指定子 / バージョン を取り出す
+# PEP 508形式の依存指定(例: "requests==2.31.0", "flask[async]>=2.0")から
+# パッケージ名 / バージョン指定子 / バージョン を取り出す
 _REQ_LINE_RE = re.compile(
     r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(==|>=|<=|~=|!=|>|<)?\s*([^\s;,#]*)?"
 )
+
+
+def _parse_requirement_string(raw: str):
+    """PEP 508形式の依存指定1件を解析する(requirements.txtの1行・pyproject.tomlの1要素で共通利用)。
+
+    戻り値: dict {raw, name, version, skip_reason} または、空行・コメントの場合はNone。
+    """
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        return None
+    if line.startswith(("-r", "-c", "--")):
+        return {"raw": raw, "name": None, "version": None,
+                "skip_reason": "他ファイルの参照・オプション行のため対象外"}
+    if line.startswith("-e") or "git+" in line or "://" in line:
+        return {"raw": raw, "name": None, "version": None,
+                "skip_reason": "PyPI以外(git/URL指定など)のため対象外"}
+
+    m = _REQ_LINE_RE.match(line)
+    if not m or not m.group(1):
+        return {"raw": raw, "name": None, "version": None,
+                "skip_reason": "行の形式を解釈できませんでした"}
+
+    name = m.group(1)
+    specifier = m.group(2)
+    version = m.group(3) or None
+    # ==以外(>=, ~= など)は「この値以上」等であり、実際に入るバージョンが確定しないため
+    # 最新バージョンの情報を参照する(目安としての判定であることをレポートに明記する)
+    pinned_version = version if specifier == "==" else None
+
+    return {"raw": raw, "name": name, "version": pinned_version, "skip_reason": None}
 
 
 def parse_requirements(path: Path):
@@ -62,38 +99,74 @@ def parse_requirements(path: Path):
     """
     entries = []
     for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith("#"):
-            continue
-        if line.startswith(("-r", "-c", "--")):
-            entries.append({"raw": raw_line, "name": None, "version": None,
-                             "skip_reason": "他ファイルの参照・オプション行のため対象外"})
-            continue
-        if line.startswith("-e") or "git+" in line or "://" in line:
-            entries.append({"raw": raw_line, "name": None, "version": None,
-                             "skip_reason": "PyPI以外(git/URL指定など)のため対象外"})
-            continue
-
-        m = _REQ_LINE_RE.match(line)
-        if not m or not m.group(1):
-            entries.append({"raw": raw_line, "name": None, "version": None,
-                             "skip_reason": "行の形式を解釈できませんでした"})
-            continue
-
-        name = m.group(1)
-        specifier = m.group(2)
-        version = m.group(3) or None
-        # ==以外(>=, ~= など)は「この値以上」等であり、実際に入るバージョンが確定しないため
-        # 最新バージョンの情報を参照する(目安としての判定であることをレポートに明記する)
-        pinned_version = version if specifier == "==" else None
-
-        entries.append({
-            "raw": raw_line, "name": name, "version": pinned_version,
-            "skip_reason": None,
-        })
+        entry = _parse_requirement_string(raw_line)
+        if entry is not None:
+            entries.append(entry)
     return entries
+
+
+def parse_pyproject(path: Path):
+    """pyproject.toml を解析し、パッケージごとの情報を返す。
+
+    対応している書き方:
+    - PEP 621形式: [project] の dependencies / optional-dependencies
+    - Poetry形式: [tool.poetry.dependencies]
+
+    Poetryのバージョン指定(^2.0, ~1.0 など)は範囲指定であり実際に入るバージョンが
+    確定しないため、常に最新版の情報で判定する(補足にその旨を記載)。
+    """
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    entries = []
+
+    project = data.get("project", {}) or {}
+    for raw in project.get("dependencies", []) or []:
+        entry = _parse_requirement_string(str(raw))
+        if entry is not None:
+            entries.append(entry)
+    for group_deps in (project.get("optional-dependencies") or {}).values():
+        for raw in group_deps or []:
+            entry = _parse_requirement_string(str(raw))
+            if entry is not None:
+                entries.append(entry)
+
+    poetry_deps = (
+        data.get("tool", {}).get("poetry", {}).get("dependencies", {}) or {}
+    )
+    for name, spec in poetry_deps.items():
+        if name.lower() == "python":
+            continue  # Python自体のバージョン指定であり、PyPIパッケージではない
+
+        if isinstance(spec, dict):
+            if any(k in spec for k in ("git", "path", "url")):
+                entries.append({"raw": f"{name} (git/path/url指定)", "name": None, "version": None,
+                                 "skip_reason": "PyPI以外(git/path/url指定)のため対象外"})
+                continue
+            version_spec = spec.get("version")
+        else:
+            version_spec = spec
+
+        raw_display = f'{name} = "{version_spec}"' if version_spec else str(name)
+        entries.append({
+            "raw": raw_display, "name": name, "version": None, "skip_reason": None,
+        })
+
+    return entries
+
+
+def find_dependency_file(target_path: Path):
+    """検査対象フォルダから、対応している依存関係ファイルを探す。
+
+    戻り値: (ファイルパス, 種別("requirements" または "pyproject")) または (None, None)
+    requirements.txt / requirements-prod.txt を優先し、無ければ pyproject.toml を見る。
+    """
+    for name in ("requirements.txt", "requirements-prod.txt"):
+        candidate = target_path / name
+        if candidate.exists():
+            return candidate, "requirements"
+    candidate = target_path / "pyproject.toml"
+    if candidate.exists():
+        return candidate, "pyproject"
+    return None, None
 
 
 def fetch_package_info(name: str, version: str = None):
@@ -127,14 +200,20 @@ def fetch_package_info(name: str, version: str = None):
     return classifiers, license_field, resolved_version, None
 
 
-def audit_requirements(req_path: Path):
-    """requirements.txt の各行を調査し、結果の一覧を返す。"""
+def audit_dependency_file(dep_path: Path, kind: str):
+    """依存関係ファイル(requirements.txt または pyproject.toml)の各項目を調査し、結果の一覧を返す。"""
     results = []
-    entries = parse_requirements(req_path)
+    if kind == "pyproject":
+        entries = parse_pyproject(dep_path)
+        unpinned_note_suffix = "(pyproject.tomlでバージョンが固定されていないため、最新版の情報で判定)"
+    else:
+        entries = parse_requirements(dep_path)
+        unpinned_note_suffix = "(requirements.txtでバージョンが固定されていないため、最新版の情報で判定)"
+
     for entry in entries:
         if entry["skip_reason"]:
             results.append({
-                "name": entry["raw"].strip(), "version": "", "level": None,
+                "name": str(entry["raw"]).strip(), "version": "", "level": None,
                 "matched": "", "note": entry["skip_reason"],
             })
             continue
@@ -154,7 +233,7 @@ def audit_requirements(req_path: Path):
         level, matched = classify_license(classifiers, license_field)
         note = LEVEL_REASON_JA[level]
         if entry["version"] is None:
-            note += "(requirements.txtでバージョンが固定されていないため、最新版の情報で判定)"
+            note += unpinned_note_suffix
 
         results.append({
             "name": entry["name"], "version": resolved_version or "(不明)",
@@ -165,23 +244,18 @@ def audit_requirements(req_path: Path):
 
 def build_report(target: str, out_path: str):
     target_path = Path(target)
-    req_file = None
-    for name in ("requirements.txt", "requirements-prod.txt"):
-        candidate = target_path / name
-        if candidate.exists():
-            req_file = candidate
-            break
+    dep_file, kind = find_dependency_file(target_path)
 
-    if req_file is None:
-        print(f"エラー: {target} に requirements.txt が見つかりません")
+    if dep_file is None:
+        print(f"エラー: {target} に requirements.txt / pyproject.toml が見つかりません")
         sys.exit(1)
 
-    print(f"検査対象: {req_file}")
-    results = audit_requirements(req_file)
+    print(f"検査対象: {dep_file}")
+    results = audit_dependency_file(dep_file, kind)
     print(f"  → {len(results)} 件のライブラリを調査しました")
 
     wb = Workbook()
-    _write_summary_sheet(wb, str(req_file), results)
+    _write_summary_sheet(wb, str(dep_file), results)
     _write_detail_sheet(wb, results)
     wb.save(out_path)
     print(f"\nレポートを作成しました: {out_path}")
