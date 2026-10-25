@@ -1,0 +1,6 @@
+# デモ用サンプル: 実在のPyPIライブラリを使い、4段階すべての判定例を示す
+requests==2.31.0
+PyYAML==6.0.1
+psycopg2==2.9.9
+mysql-connector-python==8.0.33
+this-package-should-not-exist-xyz123==1.0.0
