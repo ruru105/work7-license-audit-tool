@@ -181,7 +181,7 @@ def fetch_package_info(name: str, version: str = None):
     else:
         url = f"https://pypi.org/pypi/{name}/json"
 
-    req = urllib.request.Request(url, headers={"User-Agent": "license-audit-tool/0.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "work7-license-audit-tool/0.1"})
     try:
         # URLは常に https://pypi.org/ で始まり、パッケージ名は英数字と . _ - だけに限定して
         # 取り出しているため、file:// などの想定外の通信にはならない(banditのB310は該当しない)

@@ -10,8 +10,8 @@
 
 想定するフォルダ構成:
     GitHub/
-      security-self-check-tool/   ← 作品6
-      license-audit-tool/         ← 作品7(このファイルがある場所)
+      work6-security-self-check-tool/   ← 作品6
+      work7-license-audit-tool/         ← 作品7(このファイルがある場所)
         run_all_checks.py
 
 使い方:
@@ -31,8 +31,8 @@ THIS_DIR = Path(__file__).resolve().parent
 
 # 兄弟フォルダとして想定するフォルダ名の候補(手動でリネームしているケースも考慮)
 _SECURITY_TOOL_CANDIDATES = (
-    "security-self-check-tool",
     "work6-security-self-check-tool",
+    "security-self-check-tool",  # 旧名(リネーム前のクローン用)
 )
 
 
@@ -74,9 +74,9 @@ def run_all(target: str, security_output: str, license_output: str,
     sec_path = security_script if security_script is not None else find_security_check_script()
     if sec_path is None:
         print("─ 作品6(セキュリティ公開前チェックツール)が見つかりませんでした。")
-        print("  このフォルダ(license-audit-tool)と同じ階層に 'security-self-check-tool'")
+        print("  このフォルダ(work7-license-audit-tool)と同じ階層に 'work6-security-self-check-tool'")
         print("  という名前でクローンしてあると、セキュリティチェックも一緒に実行されます。")
-        print("  (https://github.com/ruru105/security-self-check-tool)")
+        print("  (https://github.com/ruru105/work6-security-self-check-tool)")
         print()
     else:
         print("=" * 60)

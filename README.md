@@ -1,6 +1,6 @@
 # 作品7:依存ライブラリ・ライセンス監査ツール(License Audit Tool)
 
-[![tests](https://github.com/ruru105/license-audit-tool/actions/workflows/tests.yml/badge.svg)](https://github.com/ruru105/license-audit-tool/actions/workflows/tests.yml)
+[![tests](https://github.com/ruru105/work7-license-audit-tool/actions/workflows/tests.yml/badge.svg)](https://github.com/ruru105/work7-license-audit-tool/actions/workflows/tests.yml)
 
 AIにコードを書いてもらった(いわゆる「バイブコーディング」)あと、公開・納品する前に「使っているライブラリのライセンス的に問題ないか」を確認するPythonツールです。作品6(セキュリティ公開前チェックツール)と同じ「AIコード公開前セルフチェック」シリーズの第2弾にあたります。
 
@@ -109,12 +109,12 @@ Excelレポートには次の2シートを出力します。
 
 ```
 ドキュメント\GitHub\
-  security-self-check-tool\   ← 作品6
-  license-audit-tool\         ← 作品7(このリポジトリ)
+  work6-security-self-check-tool\   ← 作品6
+  work7-license-audit-tool\        ← 作品7(このリポジトリ)
 ```
 
 ```bash
-cd license-audit-tool
+cd work7-license-audit-tool
 python run_all_checks.py <検査したいプロジェクトのフォルダ>
 ```
 
