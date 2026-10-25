@@ -41,6 +41,57 @@ def test_classify_license(classifiers, license_field, expected_level):
     assert level == expected_level
 
 
+@pytest.mark.parametrize("expression,expected_level", [
+    ("MIT", "green"),
+    ("BSD-3-Clause", "green"),
+    ("0BSD", "green"),
+    ("Apache-2.0 OR BSD-3-Clause", "green"),
+    ("MIT OR GPL-3.0-only", "green"),        # どちらかを選べる → ゆるい方(MIT)で判定
+    ("MIT AND GPL-3.0-only", "red"),         # 両方に従う → 厳しい方で判定
+    ("LGPL-2.1-or-later", "yellow"),
+    ("GPL-2.0-only WITH Classpath-exception-2.0", "red"),
+    ("MPL-2.0", "yellow"),
+])
+def test_classify_license_expression(expression, expected_level):
+    level, matched = classify_license([], None, expression)
+    assert level == expected_level
+    assert matched == expression
+
+
+def test_license_expression_takes_priority_over_other_fields():
+    # license_expression があれば、それを正式なライセンスとして採用する
+    level, _ = classify_license(["License :: OSI Approved :: GNU General Public License (GPL)"],
+                                "GPL", "MIT")
+    assert level == "green"
+
+
+def test_classifier_takes_priority_over_long_license_text():
+    # pandas 3.0.5 のように、license欄に同梱ソフトのライセンス全文(GPLへの言及を含む)が
+    # 入っていても、公式の分類(classifier)がBSDならBSDとして判定する
+    long_text = "BSD 3-Clause License\n" + "Copyright ...\n" * 50 + \
+        "Python releases have also been GPL-compatible; ...\n"
+    level, matched = classify_license(["License :: OSI Approved :: BSD License"], long_text)
+    assert level == "green"
+    assert "BSD" in matched
+
+
+def test_license_field_uses_only_first_line():
+    long_text = "BSD 3-Clause License\n" + "...\n" * 10 + "This bundles GNU General Public License code\n"
+    level, _ = classify_license([], long_text)
+    assert level == "green"
+
+
+def test_gpl_compatible_is_not_gpl():
+    level, _ = classify_license([], "PSF License (GPL-compatible)")
+    assert level == "green"
+
+
+def test_generic_classifier_falls_back_to_license_field():
+    # "License :: OSI Approved" だけでは種類が分からないため、license欄で判定する
+    level, _ = classify_license(["License :: OSI Approved"], "MIT")
+    assert level == "green"
+
+
 def test_classify_license_truncates_long_license_text():
     long_text = "LGPL " + ("x" * 500)
     level, matched = classify_license([], long_text)
@@ -164,18 +215,28 @@ def test_fetch_package_info_success():
         }
     }
     with patch("license_audit.urllib.request.urlopen", return_value=_fake_response(payload)):
-        classifiers, license_field, version, err = license_audit.fetch_package_info("requests", "2.31.0")
+        classifiers, license_field, license_expr, version, err = license_audit.fetch_package_info("requests", "2.31.0")
 
     assert err is None
     assert "License :: OSI Approved :: MIT License" in classifiers
     assert license_field == "MIT"
+    assert license_expr is None
     assert version == "2.31.0"
+
+
+def test_fetch_package_info_reads_license_expression():
+    payload = {"info": {"classifiers": [], "license": None,
+                        "license_expression": "BSD-3-Clause", "version": "3.1.0"}}
+    with patch("license_audit.urllib.request.urlopen", return_value=_fake_response(payload)):
+        classifiers, license_field, license_expr, version, err = license_audit.fetch_package_info("pandas", None)
+    assert err is None
+    assert license_expr == "BSD-3-Clause"
 
 
 def test_fetch_package_info_not_found():
     http_error = urllib.error.HTTPError(url="x", code=404, msg="Not Found", hdrs=None, fp=None)
     with patch("license_audit.urllib.request.urlopen", side_effect=http_error):
-        classifiers, license_field, version, err = license_audit.fetch_package_info("no-such-pkg", None)
+        classifiers, license_field, license_expr, version, err = license_audit.fetch_package_info("no-such-pkg", None)
 
     assert classifiers == []
     assert license_field is None
@@ -186,7 +247,7 @@ def test_fetch_package_info_not_found():
 def test_fetch_package_info_connection_error():
     url_error = urllib.error.URLError("接続できません")
     with patch("license_audit.urllib.request.urlopen", side_effect=url_error):
-        classifiers, license_field, version, err = license_audit.fetch_package_info("requests", None)
+        classifiers, license_field, license_expr, version, err = license_audit.fetch_package_info("requests", None)
 
     assert err is not None
     assert "接続" in err
@@ -198,12 +259,13 @@ def test_fetch_package_info_connection_error():
 
 def _stub_fetch(name, version=None):
     table = {
-        "good-lib": (["License :: OSI Approved :: MIT License"], "MIT", "1.0.0", None),
-        "copyleft-lib": (["License :: OSI Approved :: GNU General Public License v3 (GPLv3)"], None, "2.0.0", None),
-        "weak-copyleft-lib": (["License :: OSI Approved :: GNU Lesser General Public License v3 (LGPLv3)"], None, "3.0.0", None),
-        "missing-lib": ([], None, None, "PyPIに見つかりませんでした(missing-lib)"),
+        "good-lib": (["License :: OSI Approved :: MIT License"], "MIT", None, "1.0.0", None),
+        "copyleft-lib": (["License :: OSI Approved :: GNU General Public License v3 (GPLv3)"], None, None, "2.0.0", None),
+        "weak-copyleft-lib": (["License :: OSI Approved :: GNU Lesser General Public License v3 (LGPLv3)"], None, None, "3.0.0", None),
+        "missing-lib": ([], None, None, None, "PyPIに見つかりませんでした(missing-lib)"),
+        "modern-lib": ([], None, "BSD-3-Clause", "4.0.0", None),
     }
-    return table.get(name, ([], None, version, f"PyPIに見つかりませんでした({name})"))
+    return table.get(name, ([], None, None, version, f"PyPIに見つかりませんでした({name})"))
 
 
 def test_audit_dependency_file_requirements(tmp_path, monkeypatch):
@@ -225,6 +287,16 @@ def test_audit_dependency_file_requirements(tmp_path, monkeypatch):
     assert levels["copyleft-lib"] == "red"
     assert levels["weak-copyleft-lib"] == "yellow"
     assert levels["missing-lib"] == "gray"
+
+
+def test_audit_uses_license_expression(tmp_path, monkeypatch):
+    req = tmp_path / "requirements.txt"
+    req.write_text("modern-lib==4.0.0\n", encoding="utf-8")
+    monkeypatch.setattr(license_audit, "fetch_package_info", _stub_fetch)
+    monkeypatch.setattr(license_audit.time, "sleep", lambda *_: None)
+    results = license_audit.audit_dependency_file(req, "requirements")
+    assert results[0]["level"] == "green"
+    assert results[0]["matched"] == "BSD-3-Clause"
 
 
 def test_audit_dependency_file_pyproject(tmp_path, monkeypatch):

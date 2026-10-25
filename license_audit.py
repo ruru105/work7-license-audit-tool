@@ -172,8 +172,9 @@ def find_dependency_file(target_path: Path):
 def fetch_package_info(name: str, version: str = None):
     """PyPIの公開APIからパッケージのメタデータを取得する。
 
-    戻り値: (classifiers, license_field, resolved_version, error_message)
-    取得に失敗した場合は classifiers=[], license_field=None, error_messageに理由を入れる。
+    戻り値: (classifiers, license_field, license_expression, resolved_version, error_message)
+    取得に失敗した場合は classifiers=[], license_field=None, license_expression=None とし、
+    error_messageに理由を入れる。
     """
     if version:
         url = f"https://pypi.org/pypi/{name}/{version}/json"
@@ -182,22 +183,26 @@ def fetch_package_info(name: str, version: str = None):
 
     req = urllib.request.Request(url, headers={"User-Agent": "license-audit-tool/0.1"})
     try:
-        with urllib.request.urlopen(req, timeout=PYPI_TIMEOUT_SEC) as resp:
+        # URLは常に https://pypi.org/ で始まり、パッケージ名は英数字と . _ - だけに限定して
+        # 取り出しているため、file:// などの想定外の通信にはならない(banditのB310は該当しない)
+        with urllib.request.urlopen(req, timeout=PYPI_TIMEOUT_SEC) as resp:  # nosec B310
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            return [], None, version, f"PyPIに見つかりませんでした({name}{' ' + version if version else ''})"
-        return [], None, version, f"PyPIへの問い合わせでエラー(HTTP {e.code})"
+            return [], None, None, version, f"PyPIに見つかりませんでした({name}{' ' + version if version else ''})"
+        return [], None, None, version, f"PyPIへの問い合わせでエラー(HTTP {e.code})"
     except urllib.error.URLError as e:
-        return [], None, version, f"PyPIへの接続に失敗しました({e.reason})"
+        return [], None, None, version, f"PyPIへの接続に失敗しました({e.reason})"
     except (json.JSONDecodeError, TimeoutError, OSError) as e:
-        return [], None, version, f"PyPIからの応答を読み取れませんでした({e})"
+        return [], None, None, version, f"PyPIからの応答を読み取れませんでした({e})"
 
     info = data.get("info", {})
     classifiers = info.get("classifiers", []) or []
     license_field = (info.get("license") or "").strip() or None
+    # 近年のパッケージは、正式なライセンスを license_expression(SPDX形式)に書く(PEP 639)
+    license_expression = (info.get("license_expression") or "").strip() or None
     resolved_version = info.get("version", version)
-    return classifiers, license_field, resolved_version, None
+    return classifiers, license_field, license_expression, resolved_version, None
 
 
 def audit_dependency_file(dep_path: Path, kind: str):
@@ -218,7 +223,7 @@ def audit_dependency_file(dep_path: Path, kind: str):
             })
             continue
 
-        classifiers, license_field, resolved_version, err = fetch_package_info(
+        classifiers, license_field, license_expression, resolved_version, err = fetch_package_info(
             entry["name"], entry["version"]
         )
         time.sleep(REQUEST_INTERVAL_SEC)
@@ -230,7 +235,7 @@ def audit_dependency_file(dep_path: Path, kind: str):
             })
             continue
 
-        level, matched = classify_license(classifiers, license_field)
+        level, matched = classify_license(classifiers, license_field, license_expression)
         note = LEVEL_REASON_JA[level]
         if entry["version"] is None:
             note += unpinned_note_suffix
@@ -300,7 +305,7 @@ def _write_summary_sheet(wb, target, results):
     ws.append(["総合判定", judge])
 
     ws.append([])
-    ws.append(["※ 判定は、PyPIに登録されている公開情報(classifier・licenseフィールド)の"])
+    ws.append(["※ 判定は、PyPIに登録されている公開情報(license_expression・classifier・license欄)の"])
     ws.append(["　 キーワード一致によるものです。表記が無い・自由記述の場合は正しく判定できません。"])
     ws.append(["　 最終的な判断は、各ライブラリの配布ページでライセンス全文を確認してください。"])
 
