@@ -58,6 +58,36 @@ def test_classify_license_expression(expression, expected_level):
     assert matched == expression
 
 
+@pytest.mark.parametrize("expression,expected_level", [
+    # AND は OR より強く結びつく。括弧をはずして OR で先に分けると、GPLの義務を見落として緑になっていた
+    ("(MIT OR GPL-3.0-only) AND GPL-3.0-only", "red"),
+    ("GPL-3.0-only AND (MIT OR Apache-2.0)", "red"),
+    ("(GPL-3.0-only OR AGPL-3.0-only) AND MIT", "red"),
+    # 自動評価では緑になる複合式も、どの組み合わせを選ぶかで義務が変わるため要確認に回す
+    ("MIT AND (GPL-3.0-only OR Apache-2.0)", "yellow"),
+    ("(GPL-3.0-only AND MIT) OR Apache-2.0", "yellow"),
+    ("MIT AND Apache-2.0 OR BSD-3-Clause", "yellow"),
+    ("(LGPL-2.1-only OR MPL-2.0) AND MIT", "yellow"),
+])
+def test_classify_compound_license_expression(expression, expected_level):
+    level, matched = classify_license([], None, expression)
+    assert level == expected_level
+    assert matched.startswith(expression)
+
+
+def test_compound_expression_downgraded_to_yellow_explains_why():
+    level, matched = classify_license([], None, "MIT AND (GPL-3.0-only OR Apache-2.0)")
+    assert level == "yellow"
+    assert "複合ライセンス式" in matched
+
+
+@pytest.mark.parametrize("expression", ["(MIT OR Apache-2.0", "MIT OR Apache-2.0)", "MIT AND", "OR MIT", "()"])
+def test_malformed_license_expression_is_yellow_not_green(expression):
+    level, matched = classify_license([], None, expression)
+    assert level == "yellow"
+    assert "読み取れない" in matched
+
+
 def test_license_expression_takes_priority_over_other_fields():
     # license_expression があれば、それを正式なライセンスとして採用する
     level, _ = classify_license(["License :: OSI Approved :: GNU General Public License (GPL)"],
