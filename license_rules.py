@@ -73,29 +73,112 @@ def _match_rules(text: str) -> Optional[str]:
     return None
 
 
-def _classify_spdx(expression: str) -> Optional[str]:
+class _SpdxSyntaxError(ValueError):
+    """SPDX式として解釈できない(括弧の対応が取れない等)。"""
+
+
+_SPDX_TOKEN = re.compile(r"\(|\)|[^\s()]+")
+
+
+def _worse(a: str, b: str) -> str:
+    return a if _SEVERITY[a] >= _SEVERITY[b] else b
+
+
+def _evaluate_spdx(expression: str) -> str:
+    """SPDX式を、演算子の優先順位(WITH > AND > OR)と括弧を守って評価する。
+
+    - "A OR B": 利用者がどちらかを選べる → 条件のゆるい方
+      (ただし判定できない選択肢しか残らなければ「不明」)
+    - "A AND B": 両方の条件に従う必要がある → 条件の厳しい方
+      (判定できない部分は「不明」として扱い、安全側に倒す)
+    戻り値は "red" / "yellow" / "green" / "gray"。構文が壊れていれば _SpdxSyntaxError。
+    """
+    tokens = _SPDX_TOKEN.findall(expression)
+    pos = 0
+
+    def peek() -> Optional[str]:
+        return tokens[pos] if pos < len(tokens) else None
+
+    def parse_or() -> str:
+        nonlocal pos
+        options = [parse_and()]
+        while (peek() or "").upper() == "OR":
+            pos += 1
+            options.append(parse_and())
+        known = [lv for lv in options if lv != "gray"]
+        if not known:
+            return "gray"
+        return min(known, key=lambda lv: _SEVERITY[lv])
+
+    def parse_and() -> str:
+        nonlocal pos
+        level = parse_term()
+        while (peek() or "").upper() == "AND":
+            pos += 1
+            level = _worse(level, parse_term())
+        return level
+
+    def parse_term() -> str:
+        nonlocal pos
+        tok = peek()
+        if tok is None or tok == ")" or tok.upper() in ("AND", "OR", "WITH"):
+            raise _SpdxSyntaxError(expression)
+        if tok == "(":
+            pos += 1
+            level = parse_or()
+            if peek() != ")":
+                raise _SpdxSyntaxError(expression)
+            pos += 1
+            return level
+        words = [tok]
+        pos += 1
+        # "GPL-2.0-only WITH Classpath-exception-2.0" のような例外付きの指定は1つのライセンスとして扱う
+        while (peek() or "").upper() == "WITH":
+            pos += 1
+            nxt = peek()
+            if nxt is None or nxt in ("(", ")"):
+                raise _SpdxSyntaxError(expression)
+            words += ["WITH", nxt]
+            pos += 1
+        level = _match_rules(" ".join(words))
+        return level if level is not None else "gray"
+
+    result = parse_or()
+    if pos != len(tokens):
+        raise _SpdxSyntaxError(expression)
+    return result
+
+
+# 括弧を含む式や、AND と OR が混ざった式は、自動判定の結果が
+# 「問題なし」でも人の確認に回す(どの組み合わせを選ぶかで義務が変わるため)
+_COMPLEX_NOTE = "(括弧や AND/OR が組み合わさった複合ライセンス式のため、自動判定せず要確認にしています)"
+_SYNTAX_NOTE = "(括弧の対応などが崩れていて式として読み取れないため、要確認にしています)"
+
+
+def _is_complex_spdx(expression: str) -> bool:
+    upper = expression.upper()
+    has_and = re.search(r"\bAND\b", upper) is not None
+    has_or = re.search(r"\bOR\b", upper) is not None
+    return "(" in expression or ")" in expression or (has_and and has_or)
+
+
+def _classify_spdx(expression: str) -> Tuple[Optional[str], str]:
     """SPDX形式のライセンス式を判定する。
 
-    - "A OR B": 利用者がどちらかを選べる → 条件のゆるい方で判定
-    - "A AND B": 両方の条件に従う必要がある → 条件の厳しい方で判定
-    どの部分も判定できなければNone。
+    戻り値: (level, note)
+        level: 判定結果。どの部分も判定できなければNone
+        note: 要確認に引き上げた理由(レポートの表示に添える)。引き上げなければ空文字
     """
-    expr = expression.replace("(", " ").replace(")", " ")
-    or_parts = re.split(r"\s+OR\s+", expr, flags=re.IGNORECASE)
-    or_levels = []
-    for part in or_parts:
-        and_parts = re.split(r"\s+AND\s+", part, flags=re.IGNORECASE)
-        and_levels = [_match_rules(p) for p in and_parts if p.strip()]
-        if not and_levels:
-            continue
-        # AND の中に判定できない部分があれば、その組み合わせは「不明」扱いにする
-        levels = [lv if lv is not None else "gray" for lv in and_levels]
-        or_levels.append(max(levels, key=lambda lv: _SEVERITY[lv]))
-
-    known = [lv for lv in or_levels if lv != "gray"]
-    if known:
-        return min(known, key=lambda lv: _SEVERITY[lv])
-    return None
+    try:
+        level = _evaluate_spdx(expression)
+    except _SpdxSyntaxError:
+        # 括弧の対応が取れないなど、式として読めない場合は推測せず要確認にする
+        return "yellow", _SYNTAX_NOTE
+    if level == "gray":
+        return None, ""
+    if _is_complex_spdx(expression) and level == "green":
+        return "yellow", _COMPLEX_NOTE
+    return level, ""
 
 
 def _shorten(text: str) -> str:
@@ -122,9 +205,12 @@ def classify_license(classifiers: list, license_field: Optional[str],
     """
     # 1. license_expression(SPDX)
     if license_expression and license_expression.strip():
-        level = _classify_spdx(license_expression)
+        level, note = _classify_spdx(license_expression)
         if level is not None:
-            return level, _shorten(license_expression)
+            shown = _shorten(license_expression)
+            if note:
+                shown = f"{shown} {note}"
+            return level, shown
 
     # 2. classifiers(License :: ...)。複数ある場合は厳しい方を優先する(安全側)
     license_classifiers = [c for c in (classifiers or []) if c.startswith("License ::")]
